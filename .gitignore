@@ -1,0 +1,22 @@
+# Build outputs and compiler intermediates
+build/
+*.obj
+*.exe
+*.pdb
+*.ilk
+*.exp
+*.lib
+
+# Rendered outputs, telemetry logs, and test bundles
+*.bmp
+*.json
+*.csv
+*.CSV
+*bundle*.txt
+_tmp_*.txt
+
+# IDE / OS junk
+.vs/
+.vscode/
+Thumbs.db
+Desktop.ini
