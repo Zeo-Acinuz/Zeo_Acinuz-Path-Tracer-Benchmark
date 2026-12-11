@@ -17,10 +17,18 @@
 #include "contracts/accel_types.h"
 #include <cstdint>
 #include <cstring>
-#include <xmmintrin.h> // Baseline x86-64 SSE1 only (_mm_sqrt_ss, _mm_prefetch)
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+#include <xmmintrin.h> // Baseline x86 SSE1 (_mm_sqrt_ss)
+#elif defined(_MSC_VER) && defined(_M_ARM64)
+#include <arm64_neon.h> // MSVC ARM64 AdvSIMD (vsqrt_f32)
+#elif defined(__aarch64__)
+#include <arm_neon.h>   // GCC/Clang AArch64 AdvSIMD (vsqrt_f32)
+#endif
 
-#ifdef _MSC_VER
+#if defined(_MSC_VER)
 #pragma fp_contract(off)
+#elif defined(__clang__)
+#pragma STDC FP_CONTRACT OFF
 #endif
 
 namespace zapt {
@@ -102,7 +110,14 @@ static inline float pod_fabsf(float x) {
 }
 
 static inline float pod_sqrtf(float x) {
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
     return _mm_cvtss_f32(_mm_sqrt_ss(_mm_set_ss(x)));
+#elif defined(__aarch64__) || defined(_M_ARM64)
+    const float32x2_t vx = vdup_n_f32(x);
+    return vget_lane_f32(vsqrt_f32(vx), 0);
+#else
+    return __builtin_sqrtf(x);
+#endif
 }
 
 static inline float pod_minf(float a, float b) { return (a < b) ? a : b; }

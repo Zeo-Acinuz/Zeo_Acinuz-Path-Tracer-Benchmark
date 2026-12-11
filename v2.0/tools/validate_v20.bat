@@ -63,13 +63,35 @@ echo [Gate 2/10] 4-ISA 0-Byte SHA-256 Parity Sweep ^(CLASSIC-1080P, D2 128KB L2^
 "%EXE%" --cli --preset classic --verify-isa >> "%LOG%" 2>&1
 if errorlevel 1 goto :fail
 
-echo [Gate 3/10] Soft-Start/Stop Ramp Parity ^(--ramp-ms 0 vs 160 vs 320^)...
-"%EXE%" --cli --preset classic --spp 1 --ramp-ms 0 >> "%LOG%" 2>&1
-if errorlevel 1 goto :fail
-"%EXE%" --cli --preset classic --spp 1 --ramp-ms 160 >> "%LOG%" 2>&1
-if errorlevel 1 goto :fail
-"%EXE%" --cli --preset classic --spp 1 --ramp-ms 320 >> "%LOG%" 2>&1
-if errorlevel 1 goto :fail
+echo [Gate 3/10] Soft-Start/Stop Ramp Parity ^(--ramp-ms 0 vs 160 vs 320, SHA-locked^)...
+set "STEP_TMP=%TOOLS_DIR%\_v20_step.tmp"
+"%EXE%" --cli --preset classic --spp 1 --ramp-ms 0 > "%STEP_TMP%" 2>&1
+set "RC=%ERRORLEVEL%"
+type "%STEP_TMP%" >> "%LOG%"
+if not "%RC%"=="0" goto :fail
+call :grab_sha RAMP0_SHA
+"%EXE%" --cli --preset classic --spp 1 --ramp-ms 160 > "%STEP_TMP%" 2>&1
+set "RC=%ERRORLEVEL%"
+type "%STEP_TMP%" >> "%LOG%"
+if not "%RC%"=="0" goto :fail
+call :grab_sha RAMP160_SHA
+"%EXE%" --cli --preset classic --spp 1 --ramp-ms 320 > "%STEP_TMP%" 2>&1
+set "RC=%ERRORLEVEL%"
+type "%STEP_TMP%" >> "%LOG%"
+if not "%RC%"=="0" goto :fail
+call :grab_sha RAMP320_SHA
+if "%RAMP0_SHA%"=="" (
+    echo [ERROR] Gate 3: Failed to parse FRAME_SHA256 from ramp runs!
+    goto :fail
+)
+if /I not "%RAMP0_SHA%"=="%RAMP160_SHA%" (
+    echo [ERROR] Gate 3: Ramp SHA mismatch! 0ms=%RAMP0_SHA% vs 160ms=%RAMP160_SHA%
+    goto :fail
+)
+if /I not "%RAMP0_SHA%"=="%RAMP320_SHA%" (
+    echo [ERROR] Gate 3: Ramp SHA mismatch! 0ms=%RAMP0_SHA% vs 320ms=%RAMP320_SHA%
+    goto :fail
+)
 
 echo [Gate 4/10] Bucket Size Parity Sweep ^(auto, 8..256^) ^& D1/D3 Cache Checks...
 "%EXE%" --cli --preset classic >> "%LOG%" 2>&1
@@ -99,6 +121,8 @@ if "%NO32K%"=="0" (
     if errorlevel 1 goto :fail
 )
 "%EXE%" --cli --width 2048 --height 1152 --spp 1 --detail 2 --bounces 6 >> "%LOG%" 2>&1
+if errorlevel 1 goto :fail
+"%EXE%" --cli --width 1921 --height 1081 --spp 1 --detail 2 --bounces 6 --verify-isa >> "%LOG%" 2>&1
 if errorlevel 1 goto :fail
 for %%N in (6 8 10) do (
     "%EXE%" --cli --res 1080p --spp 4 --detail 2 --bounces %%N >> "%LOG%" 2>&1
@@ -153,6 +177,7 @@ echo [Gate 10/10] Official Locked XTREME-4K ^(4K 512spp D2 8b, 128KB L2^)...
 if errorlevel 1 goto :fail
 
 :passed
+if exist "%TOOLS_DIR%\_v20_step.tmp" del /q "%TOOLS_DIR%\_v20_step.tmp" >nul 2>&1
 echo. >> "%LOG%"
 certutil -hashfile "%EXE%" SHA256 >> "%LOG%" 2>&1
 echo.
@@ -173,7 +198,15 @@ if not errorlevel 1 (
 echo       [NEG-OK] Rejected as expected: %* >> "%LOG%"
 exit /b 0
 
+:grab_sha
+set "%~1="
+for /f "usebackq tokens=1,2,3" %%A in ("%STEP_TMP%") do (
+    if /I "%%A"=="FRAME_SHA256" set "%~1=%%C"
+)
+exit /b 0
+
 :fail
+if exist "%TOOLS_DIR%\_v20_step.tmp" del /q "%TOOLS_DIR%\_v20_step.tmp" >nul 2>&1
 echo.
 echo ========================================================================
 echo  VALIDATION FAILED - Inspect %LOG%

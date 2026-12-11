@@ -1,3 +1,4 @@
+#if defined(_WIN32)
 #ifndef _WIN32_WINNT
 #define _WIN32_WINNT 0x0A00
 #endif
@@ -8,7 +9,17 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#if defined(__x86_64__) || defined(_M_X64)
 #include <xmmintrin.h>
+#elif defined(_M_ARM64)
+#include <intrin.h>
+#endif
+#else
+#include <condition_variable>
+#if defined(__linux__) || defined(__ANDROID__)
+#include <sched.h>
+#endif
+#endif
 #include "core/thread_scheduler.h"
 #include "contracts/bsdf_pod.h"
 #include "contracts/det_math.h"
@@ -27,12 +38,74 @@
 #include <thread>
 #include <vector>
 
-#ifdef _MSC_VER
+#if defined(_MSC_VER)
 #pragma fp_contract(off)
+#elif defined(__clang__)
+#pragma STDC FP_CONTRACT OFF
 #endif
 
 namespace zapt {
 namespace {
+
+inline void zapt_atomic_store_u8(uint8_t& cell, uint8_t val) {
+#if defined(__GNUC__) || defined(__clang__)
+    __atomic_store_n(&cell, val, __ATOMIC_RELAXED);
+#else
+    std::atomic_ref<uint8_t>(cell).store(val, std::memory_order_relaxed);
+#endif
+}
+
+inline void zapt_cpu_relax() {
+#if defined(__x86_64__) || defined(_M_X64)
+    _mm_pause();
+#elif defined(_MSC_VER) && defined(_M_ARM64)
+    __yield();
+#elif defined(__aarch64__)
+    asm volatile("yield" ::: "memory");
+#else
+    std::this_thread::yield();
+#endif
+}
+
+#if !defined(_WIN32)
+struct PosixEvent {
+    std::mutex mtx;
+    std::condition_variable cv;
+    bool signaled = false;
+    void set() {
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            signaled = true;
+        }
+        cv.notify_all();
+    }
+    void reset() {
+        std::lock_guard<std::mutex> lk(mtx);
+        signaled = false;
+    }
+    void wait() {
+        std::unique_lock<std::mutex> lk(mtx);
+        cv.wait(lk, [&]() { return signaled; });
+    }
+    bool wait_for_ms(uint32_t ms) {
+        std::unique_lock<std::mutex> lk(mtx);
+        return cv.wait_for(lk, std::chrono::milliseconds(ms), [&]() { return signaled; });
+    }
+};
+#endif
+
+inline uint8_t wide_width_for_isa(IsaPath isa) {
+    if (isa == IsaPath::SSE42 || isa == IsaPath::NEON) return 4u;
+    if (isa == IsaPath::AVX2 || isa == IsaPath::AVX512) return 8u;
+    if (isa == IsaPath::SVE) {
+#if defined(ZAPT_ENABLE_SVE)
+        return (query_sve_vl_bytes_sve() >= 32u) ? 8u : 4u;
+#else
+        return 4u;
+#endif
+    }
+    return 0u;
+}
 
 constexpr uint32_t kMaxRampWaves = 32u; // Scales 8 (<=64T) -> 16 (<=256T) -> 32 (up to 2048T / 32 Win32 groups)
 constexpr uint64_t kMaxPingPongBytes = 256ull * 1024ull * 1024ull; // Ping-pong up to 4K/8K without doubling 16K/32K RAM
@@ -54,9 +127,17 @@ bool poll_atomic_cancel(const void* raw) {
 
 BucketKernelFn select_bucket_fn(IsaPath isa) {
     switch (isa) {
+#if defined(ZAPT_ENABLE_X86_SIMD) || (defined(_WIN32) && (defined(_M_X64) || defined(__x86_64__)))
         case IsaPath::SSE42:  return &render_bucket_sse42;
         case IsaPath::AVX2:   return &render_bucket_avx2;
         case IsaPath::AVX512: return &render_bucket_avx512;
+#endif
+#if defined(ZAPT_ENABLE_NEON)
+        case IsaPath::NEON:   return &render_bucket_neon;
+#endif
+#if defined(ZAPT_ENABLE_SVE)
+        case IsaPath::SVE:    return &render_bucket_sve;
+#endif
         case IsaPath::Scalar:
         default:              return &render_bucket_scalar;
     }
@@ -126,11 +207,11 @@ struct NumaReplica {
     const ColdShade* cold_shade = nullptr;
 };
 
+#if defined(_WIN32)
 NumaReplica create_numa_replica(const FastAccel& accel, IsaPath isa, uint8_t node_id) {
     NumaReplica rep{};
     rep.view = accel.view();
     rep.cold_shade = accel.cold_shade.empty() ? nullptr : accel.cold_shade.data();
-
     auto align64 = [](size_t v) -> size_t { return (v + 63u) & ~static_cast<size_t>(63u); };
 
     const size_t cold_sz = accel.cold_shade.size() * sizeof(ColdShade);
@@ -139,12 +220,13 @@ NumaReplica create_numa_replica(const FastAccel& accel, IsaPath isa, uint8_t nod
     const void* part1_src = nullptr;
     const void* part2_src = nullptr;
 
-    if (isa == IsaPath::SSE42) {
+    const uint8_t nw = wide_width_for_isa(isa);
+    if (nw == 4u) {
         part1_sz = accel.qbvh4.size() * sizeof(QBvh4Node);
         part2_sz = accel.tri_blocks4.size() * sizeof(TriBlock4);
         part1_src = accel.qbvh4.data();
         part2_src = accel.tri_blocks4.data();
-    } else if (isa == IsaPath::AVX2 || isa == IsaPath::AVX512) {
+    } else if (nw == 8u) {
         part1_sz = accel.qbvh8.size() * sizeof(QBvh8Node);
         part2_sz = accel.tri_blocks8.size() * sizeof(TriBlock8);
         part1_src = accel.qbvh8.data();
@@ -200,10 +282,10 @@ NumaReplica create_numa_replica(const FastAccel& accel, IsaPath isa, uint8_t nod
     rep.bytes = total;
     rep.cold_shade = (cold_sz > 0u) ? reinterpret_cast<const ColdShade*>(base + off3) : nullptr;
 
-    if (isa == IsaPath::SSE42) {
+    if (nw == 4u) {
         rep.view.qbvh4 = reinterpret_cast<const QBvh4Node*>(base + off1);
         rep.view.tri_blocks4 = reinterpret_cast<const TriBlock4*>(base + off2);
-    } else if (isa == IsaPath::AVX2 || isa == IsaPath::AVX512) {
+    } else if (nw == 8u) {
         rep.view.qbvh8 = reinterpret_cast<const QBvh8Node*>(base + off1);
         rep.view.tri_blocks8 = reinterpret_cast<const TriBlock8*>(base + off2);
     } else {
@@ -212,13 +294,19 @@ NumaReplica create_numa_replica(const FastAccel& accel, IsaPath isa, uint8_t nod
     }
     return rep;
 }
+#endif // _WIN32
 
 void destroy_numa_replica(NumaReplica& rep) {
+#if defined(_WIN32)
     if (rep.mem != nullptr) {
         VirtualFree(rep.mem, 0, MEM_RELEASE);
         rep.mem = nullptr;
         rep.bytes = 0;
     }
+#else
+    rep.mem = nullptr;
+    rep.bytes = 0;
+#endif
 }
 
 std::vector<uint32_t> build_spiral_order(uint32_t tiles_x, uint32_t tiles_y) {
@@ -267,9 +355,15 @@ struct SharedRenderContext {
     CameraPod cam{};
     float inv_spp = 0.0f;
 
+#if defined(_WIN32)
     HANDLE h_ready_event = nullptr;
     HANDLE h_pass_done_event = nullptr;
     HANDLE h_wave_start[kMaxRampWaves]{};
+#else
+    PosixEvent ready_event;
+    PosixEvent pass_done_event;
+    PosixEvent wave_start[kMaxRampWaves];
+#endif
 
     alignas(64) std::atomic<uint32_t> ready_workers{0};
     alignas(64) std::atomic<uint32_t> prep_ready{0};
@@ -381,7 +475,7 @@ void render_pass_buckets(SharedRenderContext& ctx,
             }
             const uint32_t tile_idx = ctx.tile_order[seq_idx];
             if (ctx.bucket_states != nullptr && tile_idx < ctx.bucket_states->size()) {
-                std::atomic_ref<uint8_t>((*ctx.bucket_states)[tile_idx]).store(1u, std::memory_order_relaxed);
+                zapt_atomic_store_u8((*ctx.bucket_states)[tile_idx], 1u);
             }
             const uint32_t tx = tile_idx % ctx.tiles_x;
             const uint32_t ty = tile_idx / ctx.tiles_x;
@@ -393,13 +487,13 @@ void render_pass_buckets(SharedRenderContext& ctx,
             const bool completed = fn(task);
             if (!completed) {
                 if (ctx.bucket_states != nullptr && tile_idx < ctx.bucket_states->size()) {
-                    std::atomic_ref<uint8_t>((*ctx.bucket_states)[tile_idx]).store(0u, std::memory_order_relaxed);
+                    zapt_atomic_store_u8((*ctx.bucket_states)[tile_idx], 0u);
                 }
                 aborted = true;
                 break;
             }
             if (ctx.bucket_states != nullptr && tile_idx < ctx.bucket_states->size()) {
-                std::atomic_ref<uint8_t>((*ctx.bucket_states)[tile_idx]).store(2u, std::memory_order_relaxed);
+                zapt_atomic_store_u8((*ctx.bucket_states)[tile_idx], 2u);
             }
             if (ctx.audit_states != nullptr && tile_idx < ctx.audit_states->size()) {
                 (*ctx.audit_states)[tile_idx] = 2u;
@@ -419,18 +513,34 @@ void render_pass_buckets(SharedRenderContext& ctx,
     }
 }
 
+#if defined(_WIN32)
 DWORD WINAPI persistent_worker_proc(LPVOID raw) {
+#else
+void persistent_worker_proc(WorkerParam* raw) {
+#endif
     auto* wp = static_cast<WorkerParam*>(raw);
     SharedRenderContext& ctx = *wp->ctx;
     const uint32_t wave_id = wp->wave_id;
     const BucketKernelFn fn = (ctx.bucket_fn != nullptr) ? ctx.bucket_fn : &render_bucket_scalar;
 
     if (wp->pin_requested) {
+#if defined(_WIN32)
         PROCESSOR_NUMBER pn{};
         GetCurrentProcessorNumberEx(&pn);
         if (pn.Group == wp->slot.group && pn.Number == wp->slot.number) {
             ctx.pinned_ok.fetch_add(1u, std::memory_order_relaxed);
         }
+#elif defined(__linux__) || defined(__ANDROID__)
+        const int cpu_id = static_cast<int>(wp->slot.group) * 64 + static_cast<int>(wp->slot.number);
+        cpu_set_t set;
+        CPU_ZERO(&set);
+        if (cpu_id >= 0 && cpu_id < CPU_SETSIZE) {
+            CPU_SET(cpu_id, &set);
+            if (sched_setaffinity(0, sizeof(set), &set) == 0) {
+                ctx.pinned_ok.fetch_add(1u, std::memory_order_relaxed);
+            }
+        }
+#endif
     }
 
     const uint32_t bkt = is_valid_bucket_size(ctx.bucket_size) ? ctx.bucket_size : 32u;
@@ -441,17 +551,30 @@ DWORD WINAPI persistent_worker_proc(LPVOID raw) {
 
     // Signal thread spawned + affinity pinned + local buffer allocated (all before ramp/timer)
     if (ctx.ready_workers.fetch_add(1u, std::memory_order_acq_rel) + 1u == ctx.total_workers) {
+        #if defined(_WIN32)
         SetEvent(ctx.h_ready_event);
+#else
+        ctx.ready_event.set();
+#endif
     }
 
     // Wait for this worker's staggered wave release
+    #if defined(_WIN32)
     WaitForSingleObject(ctx.h_wave_start[wave_id], INFINITE);
+#else
+    ctx.wave_start[wave_id].wait();
+#endif
 
     // Phase 1: Optional Pre-Timer Soft-Start Warm-Up (active ISA math on scratch buffer)
     while (static_cast<PoolPhase>(ctx.phase.load(std::memory_order_acquire)) == PoolPhase::Warmup) {
         if (ctx.cancel_flag != nullptr && ctx.cancel_flag->load(std::memory_order_relaxed)) {
+#if defined(_WIN32)
             if (ctx.h_pass_done_event) SetEvent(ctx.h_pass_done_event);
             return 0;
+#else
+            ctx.pass_done_event.set();
+            return;
+#endif
         }
         (void)fn(scratch_task);
     }
@@ -462,10 +585,15 @@ DWORD WINAPI persistent_worker_proc(LPVOID raw) {
         uint32_t spins = 0u;
         while (static_cast<PoolPhase>(ctx.phase.load(std::memory_order_acquire)) == PoolPhase::RenderPrep) {
             if (ctx.cancel_flag != nullptr && ctx.cancel_flag->load(std::memory_order_relaxed)) {
+#if defined(_WIN32)
                 if (ctx.h_pass_done_event) SetEvent(ctx.h_pass_done_event);
                 return 0;
+#else
+                ctx.pass_done_event.set();
+                return;
+#endif
             }
-            _mm_pause();
+            zapt_cpu_relax();
             if ((++spins & 4095u) == 0u) {
                 std::this_thread::yield();
             }
@@ -477,8 +605,13 @@ DWORD WINAPI persistent_worker_proc(LPVOID raw) {
     uint32_t idle_spins = 0u;
     while (static_cast<PoolPhase>(ctx.phase.load(std::memory_order_acquire)) == PoolPhase::Render) {
         if (ctx.cancel_flag != nullptr && ctx.cancel_flag->load(std::memory_order_relaxed)) {
+#if defined(_WIN32)
             if (ctx.h_pass_done_event) SetEvent(ctx.h_pass_done_event);
             return 0;
+#else
+            ctx.pass_done_event.set();
+            return;
+#endif
         }
         const uint32_t target_epoch = ctx.pass_epoch.load(std::memory_order_acquire);
         if (target_epoch <= my_epoch) {
@@ -488,7 +621,7 @@ DWORD WINAPI persistent_worker_proc(LPVOID raw) {
             if (my_epoch > 0u && ctx.keep_warm.load(std::memory_order_relaxed)) {
                 (void)fn(bridge_task);
             } else {
-                _mm_pause();
+                zapt_cpu_relax();
                 if ((++idle_spins & 1023u) == 0u) {
                     std::this_thread::yield();
                 }
@@ -500,7 +633,11 @@ DWORD WINAPI persistent_worker_proc(LPVOID raw) {
         uint8_t* dst = ctx.active_dst_rgb.load(std::memory_order_acquire);
         render_pass_buckets(ctx, wp->accel_view, wp->cold_shade, dst, local_rgb.data());
         if (ctx.pass_finished_workers.fetch_add(1u, std::memory_order_acq_rel) + 1u == ctx.total_workers) {
+            #if defined(_WIN32)
             SetEvent(ctx.h_pass_done_event);
+#else
+            ctx.pass_done_event.set();
+#endif
         }
     }
 
@@ -515,7 +652,9 @@ DWORD WINAPI persistent_worker_proc(LPVOID raw) {
         (void)fn(scratch_task);
     }
 
+#if defined(_WIN32)
     return 0;
+#endif
 }
 
 } // namespace
@@ -526,15 +665,25 @@ const char* isa_path_name(IsaPath isa) {
         case IsaPath::SSE42:  return "SSE4.2";
         case IsaPath::AVX2:   return "AVX2";
         case IsaPath::AVX512: return "AVX-512";
+        case IsaPath::NEON:   return "NEON";
+        case IsaPath::SVE:    return "SVE";
         default:              return "Unknown";
     }
 }
 
 const char* isa_kernel_tag(IsaPath isa) {
     switch (isa) {
+#if defined(ZAPT_ENABLE_X86_SIMD) || (defined(_WIN32) && (defined(_M_X64) || defined(__x86_64__)))
         case IsaPath::SSE42:  return kernel_isa_tag_sse42();
         case IsaPath::AVX2:   return kernel_isa_tag_avx2();
         case IsaPath::AVX512: return kernel_isa_tag_avx512();
+#endif
+#if defined(ZAPT_ENABLE_NEON)
+        case IsaPath::NEON:   return kernel_isa_tag_neon();
+#endif
+#if defined(ZAPT_ENABLE_SVE)
+        case IsaPath::SVE:    return kernel_isa_tag_sve();
+#endif
         case IsaPath::Scalar:
         default:              return "Scalar [Hot BVH2 + Deferred-Div + 64B ColdShade]";
     }
@@ -548,9 +697,12 @@ ScopedCachedAccel acquire_cached_accel(const Scene& scene, IsaPath isa) {
         g_cached_accel.orig_bvh_count != scene.bvh_nodes.size()) {
         g_cached_accel = build_fast_accel(scene);
     }
-    if (isa == IsaPath::SSE42) {
+    if (isa == IsaPath::SSE42 || isa == IsaPath::NEON) {
         ensure_qbvh4(g_cached_accel);
     } else if (isa == IsaPath::AVX2 || isa == IsaPath::AVX512) {
+        ensure_qbvh8(g_cached_accel);
+    } else if (isa == IsaPath::SVE) {
+        ensure_qbvh4(g_cached_accel);
         ensure_qbvh8(g_cached_accel);
     }
     out.view = g_cached_accel.view();
@@ -650,20 +802,24 @@ SoakRenderResult render_soak_mt(
             g_cached_accel.orig_bvh_count != scene.bvh_nodes.size()) {
             g_cached_accel = build_fast_accel(scene);
         }
-        if (isa == IsaPath::SSE42) {
+        if (isa == IsaPath::SSE42 || isa == IsaPath::NEON) {
             ensure_qbvh4(g_cached_accel);
         } else if (isa == IsaPath::AVX2 || isa == IsaPath::AVX512) {
+            ensure_qbvh8(g_cached_accel);
+        } else if (isa == IsaPath::SVE) {
+            ensure_qbvh4(g_cached_accel);
             ensure_qbvh8(g_cached_accel);
         }
         const auto a1 = Clock::now();
         accel_build_ms = std::chrono::duration<double, std::milli>(a1 - a0).count();
         default_view = g_cached_accel.view();
         default_cold = g_cached_accel.cold_shade.empty() ? nullptr : g_cached_accel.cold_shade.data();
-        const uint8_t isa_id = static_cast<uint8_t>(isa);
-        accel_tree_bytes = g_cached_accel.active_tree_bytes(isa_id);
-        accel_hot_bytes = g_cached_accel.active_hot_bytes(isa_id);
+        const uint8_t wwidth = wide_width_for_isa(isa);
+        accel_tree_bytes = g_cached_accel.active_tree_bytes(wwidth);
+        accel_hot_bytes = g_cached_accel.active_hot_bytes(wwidth);
         accel_cold_bytes = g_cached_accel.cold_shade_bytes();
 
+#if defined(_WIN32)
         ULONG highest_numa = 0;
         if (GetNumaHighestNodeNumber(&highest_numa) && highest_numa > 0u) {
             std::set<uint8_t> active_nodes;
@@ -676,6 +832,7 @@ SoakRenderResult render_soak_mt(
                 }
             }
         }
+#endif
     }
 
     const uint32_t tiles_x = (w + bkt - 1u) / bkt;
@@ -761,7 +918,7 @@ SoakRenderResult render_soak_mt(
                 bucket_states->assign(total_buckets, 0u);
             } else {
                 for (uint8_t& cell : *bucket_states) {
-                    std::atomic_ref<uint8_t>(cell).store(0u, std::memory_order_relaxed);
+                    zapt_atomic_store_u8(cell, 0u);
                 }
             }
         }
@@ -798,20 +955,28 @@ SoakRenderResult render_soak_mt(
 
     // Spawn persistent worker pool once
     std::vector<WorkerParam> params;
+#if defined(_WIN32)
     std::vector<HANDLE> handles;
+#else
+    std::vector<std::thread> workers;
+#endif
     if (thread_count > 0u) {
+#if defined(_WIN32)
         ctx.h_ready_event = CreateEventA(nullptr, TRUE, FALSE, nullptr);
         ctx.h_pass_done_event = CreateEventA(nullptr, TRUE, FALSE, nullptr);
         for (uint32_t wv = 0u; wv < n_waves; ++wv) {
             ctx.h_wave_start[wv] = CreateEventA(nullptr, TRUE, FALSE, nullptr);
         }
-
+#endif
         params.resize(thread_count);
+#if defined(_WIN32)
         handles.reserve(thread_count);
+#else
+        workers.reserve(thread_count);
+#endif
         for (uint32_t i = 0u; i < thread_count; ++i) {
             params[i].ctx = &ctx;
             params[i].slot = slots[i];
-            // Round-robin wave assignment spreads ramp load evenly across CCDs, cores, and NUMA nodes
             params[i].wave_id = i % n_waves;
             params[i].pin_requested = (slots[i].number < 64u);
             auto nit = numa_replicas.find(slots[i].numa_node);
@@ -822,10 +987,9 @@ SoakRenderResult render_soak_mt(
                 params[i].accel_view = default_view;
                 params[i].cold_shade = default_cold;
             }
-
+#if defined(_WIN32)
             HANDLE h_thread = CreateThread(nullptr, 0, persistent_worker_proc, &params[i], CREATE_SUSPENDED, nullptr);
             if (h_thread != nullptr) {
-                // Telemetry-safe background worker priority
                 SetThreadPriority(h_thread, THREAD_PRIORITY_BELOW_NORMAL);
 #ifdef THREAD_POWER_THROTTLING_CURRENT_VERSION
                 THREAD_POWER_THROTTLING_STATE tts{};
@@ -842,8 +1006,13 @@ SoakRenderResult render_soak_mt(
                 }
                 handles.push_back(h_thread);
             }
+#endif
         }
+#if defined(_WIN32)
         ctx.total_workers = static_cast<uint32_t>(handles.size());
+#else
+        ctx.total_workers = thread_count;
+#endif
     }
 
     auto soak_t0 = Clock::now();
@@ -862,11 +1031,17 @@ SoakRenderResult render_soak_mt(
         ctx.keep_warm.store(do_ramp, std::memory_order_release);
         ctx.phase.store(static_cast<uint32_t>(do_ramp ? PoolPhase::Warmup : PoolPhase::Render), std::memory_order_release);
 
+#if defined(_WIN32)
         for (HANDLE h_thread : handles) {
             ResumeThread(h_thread);
         }
-        // Wait for all workers to pin and allocate local buffers before soft-start or QPC timer
         WaitForSingleObject(ctx.h_ready_event, INFINITE);
+#else
+        for (uint32_t i = 0u; i < thread_count; ++i) {
+            workers.emplace_back(persistent_worker_proc, &params[i]);
+        }
+        ctx.ready_event.wait();
+#endif
 
         // Pre-Timer Scalable 8/16/32-Wave Soft-Start with 40ms Wave-0 Vcore Pull-Down (strictly outside QPC timer)
         // Holding Wave 0 for an extra 40ms steps package voltage down from single-thread turbo
@@ -876,7 +1051,11 @@ SoakRenderResult render_soak_mt(
             const uint32_t pre_pulldown_ms = (clamped_ramp_ms >= 80u) ? 40u : (clamped_ramp_ms / 2u);
             for (uint32_t wv = 0u; wv < n_waves; ++wv) {
                 ctx.active_waves.store(wv + 1u, std::memory_order_release);
+                #if defined(_WIN32)
                 SetEvent(ctx.h_wave_start[wv]);
+#else
+                ctx.wave_start[wv].set();
+#endif
                 const uint32_t dwell_ms = (wv == 0u) ? (step_ms + pre_pulldown_ms) : step_ms;
                 if (!sleep_interruptible_ms(dwell_ms, cancel_flag)) {
                     cancelled = true;
@@ -892,7 +1071,7 @@ SoakRenderResult render_soak_mt(
                         cancelled = true;
                         break;
                     }
-                    _mm_pause();
+                    zapt_cpu_relax();
                     if ((++prep_spins & 1023u) == 0u) {
                         std::this_thread::yield();
                     }
@@ -909,7 +1088,11 @@ SoakRenderResult render_soak_mt(
             prepare_pass_counters();
             if (current_pass_out != nullptr) current_pass_out->store(1u, std::memory_order_relaxed);
             ctx.active_dst_rgb.store(cur_buf, std::memory_order_release);
+            #if defined(_WIN32)
             ResetEvent(ctx.h_pass_done_event);
+#else
+            ctx.pass_done_event.reset();
+#endif
 
             TripleClockSpan clk{};
             clk.begin();
@@ -917,7 +1100,11 @@ SoakRenderResult render_soak_mt(
             ctx.phase.store(static_cast<uint32_t>(PoolPhase::Render), std::memory_order_release);
             if (!do_ramp) {
                 for (uint32_t wv = 0u; wv < n_waves; ++wv) {
-                    SetEvent(ctx.h_wave_start[wv]);
+                    #if defined(_WIN32)
+                SetEvent(ctx.h_wave_start[wv]);
+#else
+                ctx.wave_start[wv].set();
+#endif
                 }
             }
 
@@ -925,8 +1112,12 @@ SoakRenderResult render_soak_mt(
                 // Interruptible wait: wakes immediately on pass completion (WAIT_OBJECT_0),
                 // and polls cancel_flag every 20 ms to guarantee zero cancel-race deadlocks.
                 while (true) {
-                    const DWORD wait_rc = WaitForSingleObject(ctx.h_pass_done_event, 20u);
-                    if (wait_rc == WAIT_OBJECT_0) {
+#if defined(_WIN32)
+                    const bool done_now = (WaitForSingleObject(ctx.h_pass_done_event, 20u) == WAIT_OBJECT_0);
+#else
+                    const bool done_now = ctx.pass_done_event.wait_for_ms(20u);
+#endif
+                    if (done_now) {
                         break;
                     }
                     if (cancel_flag != nullptr && cancel_flag->load(std::memory_order_relaxed)) {
@@ -965,7 +1156,11 @@ SoakRenderResult render_soak_mt(
                     prepare_pass_counters();
                     if (current_pass_out != nullptr) current_pass_out->store(pass_num, std::memory_order_relaxed);
                     ctx.active_dst_rgb.store(cur_buf, std::memory_order_release);
-                    ResetEvent(ctx.h_pass_done_event);
+                    #if defined(_WIN32)
+            ResetEvent(ctx.h_pass_done_event);
+#else
+            ctx.pass_done_event.reset();
+#endif
                     clk.begin();
                     ctx.pass_epoch.store(pass_num, std::memory_order_release);
 
@@ -1019,7 +1214,11 @@ SoakRenderResult render_soak_mt(
                 prepare_pass_counters();
                 if (current_pass_out != nullptr) current_pass_out->store(pass_num, std::memory_order_relaxed);
                 ctx.active_dst_rgb.store(cur_buf, std::memory_order_release);
-                ResetEvent(ctx.h_pass_done_event);
+                #if defined(_WIN32)
+            ResetEvent(ctx.h_pass_done_event);
+#else
+            ctx.pass_done_event.reset();
+#endif
                 clk.begin();
                 ctx.pass_epoch.store(pass_num, std::memory_order_release);
             }
@@ -1043,12 +1242,22 @@ SoakRenderResult render_soak_mt(
         ctx.phase.store(static_cast<uint32_t>(PoolPhase::Exit), std::memory_order_release);
         ctx.active_waves.store(0u, std::memory_order_release);
         for (uint32_t wv = 0u; wv < n_waves; ++wv) {
+#if defined(_WIN32)
             if (ctx.h_wave_start[wv]) SetEvent(ctx.h_wave_start[wv]);
+#else
+            ctx.wave_start[wv].set();
+#endif
         }
+#if defined(_WIN32)
         for (HANDLE h_thread : handles) {
             WaitForSingleObject(h_thread, INFINITE);
             CloseHandle(h_thread);
         }
+#else
+        for (std::thread& th : workers) {
+            if (th.joinable()) th.join();
+        }
+#endif
 
         // Ensure out_rgb24 holds the final completed pass pixels without reallocating out_rgb24
         if (!cancelled && last_written_buf != out_rgb24.data() && expected_rgb > 0u) {
@@ -1117,11 +1326,13 @@ SoakRenderResult render_soak_mt(
         }
     }
 
+#if defined(_WIN32)
     if (ctx.h_ready_event) CloseHandle(ctx.h_ready_event);
     if (ctx.h_pass_done_event) CloseHandle(ctx.h_pass_done_event);
     for (uint32_t wv = 0u; wv < n_waves; ++wv) {
         if (ctx.h_wave_start[wv]) CloseHandle(ctx.h_wave_start[wv]);
     }
+#endif
     for (auto& kv : numa_replicas) {
         destroy_numa_replica(kv.second);
     }

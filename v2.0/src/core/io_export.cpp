@@ -128,7 +128,10 @@ bool write_result_json(const std::string& path, const CpuInfo& cpu, const BenchR
     ofs << "    \"telemetry_safe_priority_ok\": " << (cpu.guard.telemetry_safe_priority_ok ? "true" : "false") << ",\n";
     ofs << "    \"isa_caps\": { \"sse42\": " << (cpu.has_sse42 ? "true" : "false")
         << ", \"avx2\": " << (cpu.has_avx2 ? "true" : "false")
-        << ", \"avx512\": " << (cpu.has_avx512 ? "true" : "false") << " }\n";
+        << ", \"avx512\": " << (cpu.has_avx512 ? "true" : "false")
+        << ", \"neon\": " << (cpu.has_neon ? "true" : "false")
+        << ", \"sve\": " << (cpu.has_sve ? "true" : "false")
+        << ", \"sve_vl_bytes\": " << cpu.sve_vl_bytes << " }\n";
     ofs << "  },\n";
     ofs << "  \"run\": {\n";
     ofs << "    \"preset_name\": \"" << json_escape(res.preset_name) << "\",\n";

@@ -221,7 +221,9 @@ enum class IsaPath : uint8_t {
     Scalar = 0,
     SSE42  = 1,
     AVX2   = 2,
-    AVX512 = 3
+    AVX512 = 3,
+    NEON   = 4,
+    SVE    = 5
 };
 
 enum class OfficialPreset : uint8_t {
@@ -316,6 +318,9 @@ struct CpuInfo {
     bool has_sse42 = false;
     bool has_avx2 = false;
     bool has_avx512 = false;
+    bool has_neon = false;
+    bool has_sve = false;
+    uint32_t sve_vl_bytes = 0; // Active SVE vector length in bytes (16=128b, 32=256b, 64=512b; 0 if no SVE)
     IsaPath best_isa = IsaPath::Scalar;
     GuardEnv guard{};
     std::vector<PhysicalCore> cores;

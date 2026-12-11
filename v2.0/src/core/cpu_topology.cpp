@@ -1,3 +1,4 @@
+#if defined(_WIN32)
 #ifndef _WIN32_WINNT
 #define _WIN32_WINNT 0x0A00
 #endif
@@ -10,6 +11,7 @@
 #include <windows.h>
 #include <intrin.h>
 #include "core/cpu_topology.h"
+#include "contracts/accel_types.h"
 #include "guard/verify_guard.h"
 #include <algorithm>
 #include <cstdio>
@@ -36,6 +38,7 @@ std::string trim_spaces(const std::string& s) {
 }
 
 std::string read_cpu_brand() {
+#if defined(_M_X64) || defined(__x86_64__)
     int regs[4]{};
     __cpuid(regs, static_cast<int>(0x80000000u));
     const uint32_t max_ext = static_cast<uint32_t>(regs[0]);
@@ -51,6 +54,18 @@ std::string read_cpu_brand() {
     brand[48] = '\0';
     std::string cleaned = trim_spaces(std::string(brand));
     return cleaned.empty() ? "Unknown x86-64 CPU" : cleaned;
+#else
+    char brand[128]{};
+    DWORD cb = sizeof(brand) - 1u;
+    if (RegGetValueA(HKEY_LOCAL_MACHINE,
+                     "HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0",
+                     "ProcessorNameString",
+                     RRF_RT_REG_SZ, nullptr, brand, &cb) == ERROR_SUCCESS && brand[0] != '\0') {
+        std::string cleaned = trim_spaces(std::string(brand));
+        if (!cleaned.empty()) return cleaned;
+    }
+    return "Windows ARM64 Processor";
+#endif
 }
 
 struct CpuSetMeta {
@@ -170,112 +185,13 @@ bool disable_process_power_throttling() {
 #endif
 }
 
-uint32_t hw_threads_in_first_n_cores(const CpuInfo& cpu, uint32_t core_count) {
-    const uint32_t clamped = std::clamp(core_count, 1u, std::max(1u, cpu.physical_cores));
-    uint32_t sum = 0;
-    for (uint32_t c = 0; c < clamped && c < cpu.cores.size(); ++c) {
-        sum += static_cast<uint32_t>(cpu.cores[c].slots.size());
-    }
-    return std::max(1u, sum);
-}
-
-uint32_t core_index_for_logical_slot(const CpuInfo& cpu, uint32_t logical_slot_index) {
-    uint32_t cursor = 0u;
-    for (uint32_t c = 0u; c < static_cast<uint32_t>(cpu.cores.size()); ++c) {
-        const uint32_t n = static_cast<uint32_t>(cpu.cores[c].slots.size());
-        if (logical_slot_index < cursor + n) {
-            return c;
-        }
-        cursor += n;
-    }
-    return 0u;
-}
-
-std::string classify_cache_advisory(const CpuInfo& cpu,
-                                    uint32_t cores_used,
-                                    uint64_t tree_bytes,
-                                    uint64_t hot_bytes,
-                                    uint64_t cold_and_tex_bytes,
-                                    PinMode pin_mode,
-                                    const std::vector<uint32_t>* pinned_indices) {
-    // hot_bytes already includes tree_bytes; total_ws covers Tree + HotTris/TriBlocks + ColdShade + Textures
-    const uint64_t total_ws = hot_bytes + cold_and_tex_bytes;
-
-    // 1. Check strict L1D / L0D residency (reserving 25% of L1D for thread-private stack/tile buffers)
-    const uint64_t l1d_bytes = static_cast<uint64_t>(cpu.l1d_kb > 0u ? cpu.l1d_kb : 32u) * 1024ull;
-    if (total_ws > 0u && total_ws <= (l1d_bytes * 3ull) / 4ull) {
-        return "L1D-RESIDENT (Pure ALU/SIMD Compute)";
-    }
-
-    // 2. Check strict L2 residency (fits inside private/cluster L2 even on L3-less LP-E & mobile cores)
-    const uint32_t eff_l2_kb = (cpu.l2_min_kb > 0u) ? cpu.l2_min_kb : cpu.l2_kb;
-    const uint64_t l2_bytes = static_cast<uint64_t>(eff_l2_kb) * 1024ull;
-    if (l2_bytes > 0u && total_ws <= (l2_bytes * 7ull) / 8ull) {
-        return "L2-RESIDENT (All-Core & LP-E Friendly)";
-    }
-
-    std::vector<uint32_t> active_cores;
-    if (pin_mode == PinMode::Cores && pinned_indices != nullptr && !pinned_indices->empty()) {
-        for (uint32_t ci : *pinned_indices) {
-            if (ci < cpu.cores.size()) active_cores.push_back(ci);
-        }
-    } else if (pin_mode == PinMode::Threads && pinned_indices != nullptr && !pinned_indices->empty()) {
-        std::set<uint32_t> unique_cores;
-        for (uint32_t ti : *pinned_indices) {
-            if (ti < cpu.all_slots.size()) {
-                unique_cores.insert(core_index_for_logical_slot(cpu, ti));
-            }
-        }
-        active_cores.assign(unique_cores.begin(), unique_cores.end());
-    } else {
-        const uint32_t check_n = std::min(cores_used, static_cast<uint32_t>(cpu.cores.size()));
-        active_cores.reserve(check_n);
-        for (uint32_t c = 0u; c < check_n; ++c) {
-            active_cores.push_back(c);
-        }
-    }
-
-    uint32_t l3_cores = 0u;
-    uint32_t l3_less_cores = 0u;
-    uint64_t eff_l3_slice = 0u;
-    for (uint32_t ci : active_cores) {
-        const PhysicalCore& pc = cpu.cores[ci];
-        if (!pc.has_l3) {
-            ++l3_less_cores;
-        } else {
-            ++l3_cores;
-            if (pc.l3_bytes > 0u) {
-                eff_l3_slice = (eff_l3_slice == 0u) ? pc.l3_bytes : std::min(eff_l3_slice, pc.l3_bytes);
-            }
-        }
-    }
-    if (eff_l3_slice == 0u) {
-        eff_l3_slice = cpu.l3_slice_bytes;
-    }
-
-    if (l3_less_cores > 0u && l3_cores == 0u) {
-        return "DRAM-STREAMING (Pinned L3-less LP-E Cores Only)";
-    }
-    if (eff_l3_slice == 0u) {
-        return "DRAM-STREAMING (No L3 Reported)";
-    }
-    if (l3_less_cores > 0u) {
-        if (total_ws <= eff_l3_slice) return "L3-RESIDENT on P/E + DRAM-STREAM on LP-E";
-        if (hot_bytes <= eff_l3_slice) return "HOT-L3 on P/E + DRAM-STREAM on LP-E";
-        return "EXTREME DRAM/IMC SPILL (Exceeds L3 Slice)";
-    }
-    if (total_ws <= eff_l3_slice) return "L3-RESIDENT (Compute-Bound)";
-    if (hot_bytes <= eff_l3_slice) return "HOT-L3 / COLD-STREAM (Hybrid L3 + IMC)";
-    if (tree_bytes <= eff_l3_slice) return "TREE-L3 / TRI-STREAM (Hybrid IMC + L3)";
-    return "EXTREME DRAM/IMC SPILL (Exceeds L3 Slice)";
-}
-
 CpuInfo query_cpu_info() {
     CpuInfo info{};
     info.power_throttling_disabled = disable_process_power_throttling();
     info.guard = query_verify_guard_env();
     info.brand = read_cpu_brand();
 
+#if defined(_M_X64) || defined(__x86_64__)
     int regs0[4]{};
     __cpuid(regs0, 0);
     const int max_leaf = regs0[0];
@@ -304,6 +220,14 @@ CpuInfo query_cpu_info() {
     else if (info.has_avx2) info.best_isa = IsaPath::AVX2;
     else if (info.has_sse42) info.best_isa = IsaPath::SSE42;
     else info.best_isa = IsaPath::Scalar;
+#elif defined(_M_ARM64)
+#if defined(ZAPT_ENABLE_NEON)
+    info.has_neon = true;
+    info.best_isa = IsaPath::NEON;
+#else
+    info.best_isa = IsaPath::Scalar;
+#endif
+#endif
 
     const WORD active_groups = GetActiveProcessorGroupCount();
     info.processor_groups = (active_groups > 0u) ? static_cast<uint32_t>(active_groups) : 1u;
@@ -437,6 +361,481 @@ CpuInfo query_cpu_info() {
         info.avail_ram_mb = static_cast<uint64_t>(mem.ullAvailPhys / (1024ull * 1024ull));
     }
     return info;
+}
+
+#else
+#include "core/cpu_topology.h"
+#include "contracts/accel_types.h"
+#include "guard/verify_guard.h"
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <map>
+#include <set>
+#include <string>
+#include <thread>
+#include <unistd.h>
+#include <utility>
+#include <vector>
+
+#if defined(__linux__) || defined(__ANDROID__)
+#include <sys/auxv.h>
+#endif
+#if defined(__ANDROID__)
+#include <sys/system_properties.h>
+#endif
+#if defined(__APPLE__)
+#include <sys/sysctl.h>
+#endif
+
+namespace zapt {
+namespace {
+
+std::string trim_ws(const std::string& s) {
+    size_t a = 0;
+    while (a < s.size() && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r' || s[a] == '\n')) ++a;
+    size_t b = s.size();
+    while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r' || s[b - 1] == '\n')) --b;
+    return s.substr(a, b - a);
+}
+
+std::string read_first_line(const std::string& path) {
+    std::ifstream ifs(path);
+    std::string line;
+    if (std::getline(ifs, line)) return trim_ws(line);
+    return "";
+}
+
+uint64_t parse_cache_size_bytes(const std::string& s) {
+    if (s.empty()) return 0ull;
+    char* endp = nullptr;
+    const unsigned long long val = std::strtoull(s.c_str(), &endp, 10);
+    if (endp == s.c_str()) return 0ull;
+    if (*endp == 'K' || *endp == 'k') return static_cast<uint64_t>(val) * 1024ull;
+    if (*endp == 'M' || *endp == 'm') return static_cast<uint64_t>(val) * 1024ull * 1024ull;
+    return static_cast<uint64_t>(val);
+}
+
+#if defined(__ANDROID__)
+std::string read_android_prop(const char* key) {
+    const prop_info* pi = __system_property_find(key);
+    if (pi == nullptr) return "";
+    std::string out;
+    __system_property_read_callback(
+        pi,
+        [](void* cookie, const char*, const char* value, uint32_t) {
+            if (value != nullptr) {
+                *static_cast<std::string*>(cookie) = value;
+            }
+        },
+        &out);
+    return trim_ws(out);
+}
+#endif
+
+#if defined(__APPLE__)
+bool sysctl_u64(const char* name, uint64_t& out) {
+    uint64_t val = 0ull;
+    size_t sz = sizeof(val);
+    if (sysctlbyname(name, &val, &sz, nullptr, 0) == 0) {
+        out = val;
+        return true;
+    }
+    return false;
+}
+bool sysctl_u32(const char* name, uint32_t& out) {
+    uint32_t val = 0u;
+    size_t sz = sizeof(val);
+    if (sysctlbyname(name, &val, &sz, nullptr, 0) == 0) {
+        out = val;
+        return true;
+    }
+    return false;
+}
+#endif
+
+std::string read_posix_cpu_brand() {
+#if defined(__APPLE__)
+    char buf[256]{};
+    size_t sz = sizeof(buf);
+    if (sysctlbyname("machdep.cpu.brand_string", buf, &sz, nullptr, 0) == 0 && buf[0] != '\0') {
+        return trim_ws(buf);
+    }
+    return "Apple Silicon ARM64";
+#else
+#if defined(__ANDROID__)
+    // Universal Android SoC + device model detection (Android 10..16+, Qualcomm/MediaTek/Exynos/Tensor/etc.)
+    const std::string soc_mfg   = read_android_prop("ro.soc.manufacturer");
+    const std::string soc_model = read_android_prop("ro.soc.model");
+    const std::string board_plt = read_android_prop("ro.board.platform");
+    const std::string dev_model = read_android_prop("ro.product.model");
+    std::string chip;
+    if (!soc_model.empty()) {
+        if (!soc_mfg.empty() && soc_model.find(soc_mfg) == std::string::npos) {
+            chip = soc_mfg + " " + soc_model;
+        } else {
+            chip = soc_model;
+        }
+    } else if (!board_plt.empty()) {
+        chip = board_plt;
+    }
+    if (!chip.empty() && !dev_model.empty()) {
+        return chip + " (" + dev_model + ")";
+    }
+    if (!chip.empty()) return chip;
+    if (!dev_model.empty()) return "Android ARM64 (" + dev_model + ")";
+#endif
+    std::ifstream ifs("/proc/cpuinfo");
+    std::string line, hw, model;
+    while (std::getline(ifs, line)) {
+        if (model.empty() && line.rfind("model name", 0) == 0) {
+            const size_t c = line.find(':');
+            if (c != std::string::npos) model = trim_ws(line.substr(c + 1));
+        } else if (hw.empty() && line.rfind("Hardware", 0) == 0) {
+            const size_t c = line.find(':');
+            if (c != std::string::npos) hw = trim_ws(line.substr(c + 1));
+        }
+    }
+    if (!model.empty()) return model;
+    if (!hw.empty()) return hw;
+#if defined(__ANDROID__)
+    return "Android ARM64 SoC";
+#elif defined(__aarch64__)
+    return "ARM64 Processor";
+#else
+    return "Linux x86-64 Processor";
+#endif
+#endif
+}
+
+} // namespace
+
+bool disable_process_power_throttling() {
+    return false;
+}
+
+CpuInfo query_cpu_info() {
+    CpuInfo info{};
+    info.power_throttling_disabled = disable_process_power_throttling();
+    info.guard = query_verify_guard_env();
+    info.brand = read_posix_cpu_brand();
+
+#if defined(__aarch64__)
+    // ARMv8-A / ARMv9-A mandatory AdvSIMD (NEON)
+    info.has_neon = true;
+#if defined(__linux__) || defined(__ANDROID__)
+    const unsigned long hwcap = getauxval(AT_HWCAP);
+#ifndef HWCAP_ASIMD
+    constexpr unsigned long HWCAP_ASIMD = (1ul << 1);
+#endif
+#ifndef HWCAP_SVE
+    constexpr unsigned long HWCAP_SVE = (1ul << 22);
+#endif
+    info.has_neon = ((hwcap & HWCAP_ASIMD) != 0ul);
+    info.has_sve  = ((hwcap & HWCAP_SVE) != 0ul);
+#if defined(ZAPT_ENABLE_SVE)
+    if (info.has_sve) {
+        // Safe to query SVE VL inside isolated +sve TU only after HWCAP_SVE is confirmed
+        info.sve_vl_bytes = query_sve_vl_bytes_sve();
+    }
+#else
+    // SVE kernel not linked yet in this build
+    info.has_sve = false;
+    info.sve_vl_bytes = 0u;
+#endif
+#endif // linux/android
+#if !defined(ZAPT_ENABLE_NEON)
+    info.has_neon = false;
+#endif
+    if (info.has_sve)       info.best_isa = IsaPath::SVE;
+    else if (info.has_neon) info.best_isa = IsaPath::NEON;
+    else                    info.best_isa = IsaPath::Scalar;
+#elif defined(__x86_64__)
+    // Linux x86-64: Scalar baseline in Stage 2 POSIX build
+    info.best_isa = IsaPath::Scalar;
+#endif
+
+    // Discover online CPUs and rank heterogeneous clusters (e.g. S22 1xX2 + 3xA710 + 4xA510)
+    const uint32_t n_online = std::max(1u, static_cast<uint32_t>(std::thread::hardware_concurrency()));
+    uint32_t min_l1d_kb = 0xFFFFFFFFu;
+    uint32_t min_l2_kb  = 0xFFFFFFFFu;
+    uint32_t max_l2_kb  = 0u;
+    uint64_t max_l3_bytes = 0ull;
+
+    std::vector<uint64_t> cpu_freq(n_online, 0ull);
+    std::set<uint64_t> distinct_freqs;
+    for (uint32_t c = 0u; c < n_online; ++c) {
+        char pbuf[160]{};
+        std::snprintf(pbuf, sizeof(pbuf), "/sys/devices/system/cpu/cpu%u/cpufreq/cpuinfo_max_freq", c);
+        const std::string fstr = read_first_line(pbuf);
+        if (!fstr.empty()) {
+            cpu_freq[c] = static_cast<uint64_t>(std::strtoull(fstr.c_str(), nullptr, 10));
+        } else {
+            // Fallback for Android SELinux shells where cpufreq is unreadable: read MIDR_EL1 part ID
+            std::snprintf(pbuf, sizeof(pbuf), "/sys/devices/system/cpu/cpu%u/regs/identification/midr_el1", c);
+            const std::string mstr = read_first_line(pbuf);
+            if (!mstr.empty()) {
+                const uint64_t midr = static_cast<uint64_t>(std::strtoull(mstr.c_str(), nullptr, 0));
+                const uint32_t part = static_cast<uint32_t>((midr >> 4u) & 0xFFFu);
+                // ARM Cortex part numbers ascend monotonically with tier (A510=0xD46 < A710=0xD47 < X2=0xD48)
+                cpu_freq[c] = static_cast<uint64_t>(part);
+            }
+        }
+        if (cpu_freq[c] > 0ull) distinct_freqs.insert(cpu_freq[c]);
+        // Probe L1D / L2 / L3 cache sizes if exposed by sysfs
+        for (uint32_t idx = 0u; idx < 6u; ++idx) {
+            std::snprintf(pbuf, sizeof(pbuf), "/sys/devices/system/cpu/cpu%u/cache/index%u/level", c, idx);
+            const std::string lvl_s = read_first_line(pbuf);
+            if (lvl_s.empty()) break;
+            const int lvl = std::atoi(lvl_s.c_str());
+            std::snprintf(pbuf, sizeof(pbuf), "/sys/devices/system/cpu/cpu%u/cache/index%u/type", c, idx);
+            const std::string typ = read_first_line(pbuf);
+            std::snprintf(pbuf, sizeof(pbuf), "/sys/devices/system/cpu/cpu%u/cache/index%u/size", c, idx);
+            const uint64_t sz = parse_cache_size_bytes(read_first_line(pbuf));
+            if (lvl == 1 && (typ == "Data" || typ == "Unified") && sz > 0ull) {
+                const uint32_t kb = static_cast<uint32_t>(sz / 1024ull);
+                if (kb < min_l1d_kb) min_l1d_kb = kb;
+            } else if (lvl == 2 && sz > 0ull) {
+                const uint32_t kb = static_cast<uint32_t>(sz / 1024ull);
+                if (kb < min_l2_kb) min_l2_kb = kb;
+                if (kb > max_l2_kb) max_l2_kb = kb;
+            } else if (lvl == 3 && sz > 0ull) {
+                if (sz > max_l3_bytes) max_l3_bytes = sz;
+            }
+        }
+    }
+
+    if (min_l1d_kb != 0xFFFFFFFFu) info.l1d_kb = min_l1d_kb;
+    info.l2_kb = max_l2_kb;
+    info.l2_min_kb = (min_l2_kb != 0xFFFFFFFFu) ? min_l2_kb : max_l2_kb;
+    if (max_l3_bytes > 0ull) {
+        info.l3_slices = 1u;
+        info.l3_slice_bytes = max_l3_bytes;
+        info.l3_total_bytes = max_l3_bytes;
+    }
+
+    // Map distinct max frequencies to ascending efficiency_class (highest freq = highest tier)
+    std::map<uint64_t, uint8_t> freq_to_tier;
+    uint8_t tier_id = 0u;
+    for (uint64_t f : distinct_freqs) {
+        freq_to_tier[f] = tier_id++;
+    }
+
+    for (uint32_t c = 0u; c < n_online; ++c) {
+        PhysicalCore pc{};
+        pc.core_index = c;
+        pc.efficiency_class = (cpu_freq[c] > 0ull) ? freq_to_tier[cpu_freq[c]] : 0u;
+        pc.scheduling_class = pc.efficiency_class;
+        pc.numa_node = 0u;
+        // If sysfs omits L3 entirely, mark has_l3=true so classify_cache_advisory reports
+        // "No L3 Reported" rather than falsely flagging symmetric cores as L3-less LP-E.
+        pc.has_l3 = true;
+        pc.l3_bytes = max_l3_bytes;
+        pc.slots.push_back({static_cast<uint16_t>(c / 64u), static_cast<uint8_t>(c % 64u), 0u});
+        info.cores.push_back(std::move(pc));
+    }
+
+    info.core_tiers = static_cast<uint32_t>(std::max<size_t>(1u, distinct_freqs.size()));
+    info.is_hybrid = (info.core_tiers > 1u);
+
+    // Rank highest-performance cores first (Prime -> Performance -> Efficiency)
+    std::sort(info.cores.begin(), info.cores.end(), [](const PhysicalCore& a, const PhysicalCore& b) {
+        if (a.efficiency_class != b.efficiency_class) return a.efficiency_class > b.efficiency_class;
+        if (a.slots[0].group != b.slots[0].group) return a.slots[0].group < b.slots[0].group;
+        return a.slots[0].number < b.slots[0].number;
+    });
+    for (uint32_t i = 0u; i < info.cores.size(); ++i) {
+        info.cores[i].core_index = i;
+        for (const ThreadSlot& sl : info.cores[i].slots) {
+            info.all_slots.push_back(sl);
+        }
+    }
+    info.physical_cores = static_cast<uint32_t>(info.cores.size());
+    info.logical_threads = static_cast<uint32_t>(info.all_slots.size());
+    info.single_core_threads = 1u;
+
+    char topo_buf[192]{};
+    const double l3_mb = static_cast<double>(info.l3_slice_bytes) / (1024.0 * 1024.0);
+    if (info.is_hybrid) {
+        std::snprintf(topo_buf, sizeof(topo_buf),
+            "Hybrid %uC/%uT (%u tiers) | %.0f MB L3 | %u KB L1D",
+            info.physical_cores, info.logical_threads, info.core_tiers, l3_mb, info.l1d_kb);
+    } else {
+        std::snprintf(topo_buf, sizeof(topo_buf),
+            "Symmetric %uC/%uT | %.0f MB L3 | %u KB L1D",
+            info.physical_cores, info.logical_threads, l3_mb, info.l1d_kb);
+    }
+    info.topology_summary = topo_buf;
+
+#if defined(__APPLE__)
+    uint64_t mem_bytes = 0ull;
+    if (sysctl_u64("hw.memsize", mem_bytes)) {
+        info.ram_mb = mem_bytes / (1024ull * 1024ull);
+        info.avail_ram_mb = info.ram_mb;
+    }
+    uint64_t p_l1d = 0ull, e_l1d = 0ull, p_l2 = 0ull, e_l2 = 0ull;
+    if (sysctl_u64("hw.perflevel0.l1dcachesize", p_l1d) && p_l1d > 0ull) {
+        info.l1d_kb = static_cast<uint32_t>(p_l1d / 1024ull);
+    } else if (sysctl_u64("hw.l1dcachesize", p_l1d) && p_l1d > 0ull) {
+        info.l1d_kb = static_cast<uint32_t>(p_l1d / 1024ull);
+    }
+    if (sysctl_u64("hw.perflevel1.l1dcachesize", e_l1d) && e_l1d > 0ull) {
+        const uint32_t ekb = static_cast<uint32_t>(e_l1d / 1024ull);
+        if (info.l1d_kb == 0u || ekb < info.l1d_kb) info.l1d_kb = ekb;
+    }
+    if (sysctl_u64("hw.perflevel0.l2cachesize", p_l2) && p_l2 > 0ull) {
+        info.l2_kb = static_cast<uint32_t>(p_l2 / 1024ull);
+        info.l2_min_kb = info.l2_kb;
+    } else if (sysctl_u64("hw.l2cachesize", p_l2) && p_l2 > 0ull) {
+        info.l2_kb = static_cast<uint32_t>(p_l2 / 1024ull);
+        info.l2_min_kb = info.l2_kb;
+    }
+    if (sysctl_u64("hw.perflevel1.l2cachesize", e_l2) && e_l2 > 0ull) {
+        const uint32_t ekb = static_cast<uint32_t>(e_l2 / 1024ull);
+        if (info.l2_min_kb == 0u || ekb < info.l2_min_kb) info.l2_min_kb = ekb;
+        if (ekb > info.l2_kb) info.l2_kb = ekb;
+    }
+    uint32_t n_perflevels = 1u, p_cores = 0u, e_cores = 0u;
+    if (sysctl_u32("hw.nperflevels", n_perflevels) && n_perflevels > 1u &&
+        sysctl_u32("hw.perflevel0.physicalcpu", p_cores) &&
+        sysctl_u32("hw.perflevel1.physicalcpu", e_cores) &&
+        p_cores > 0u && e_cores > 0u) {
+        info.core_tiers = n_perflevels;
+        info.is_hybrid = true;
+        for (uint32_t i = 0u; i < info.cores.size(); ++i) {
+            info.cores[i].efficiency_class = (i < p_cores) ? 1u : 0u;
+            info.cores[i].scheduling_class = info.cores[i].efficiency_class;
+        }
+        std::snprintf(topo_buf, sizeof(topo_buf),
+            "Hybrid %uC/%uT (%uP+%uE) | %.0f MB L2 | %u KB L1D",
+            info.physical_cores, info.logical_threads, p_cores, e_cores,
+            static_cast<double>(info.l2_kb) / 1024.0, info.l1d_kb);
+        info.topology_summary = topo_buf;
+    } else if (info.l2_kb > 0u || info.l1d_kb > 0u) {
+        std::snprintf(topo_buf, sizeof(topo_buf),
+            "Symmetric %uC/%uT | %.0f MB L2 | %u KB L1D",
+            info.physical_cores, info.logical_threads,
+            static_cast<double>(info.l2_kb) / 1024.0, info.l1d_kb);
+        info.topology_summary = topo_buf;
+    }
+#elif defined(__linux__) || defined(__ANDROID__)
+    std::ifstream mifs("/proc/meminfo");
+    std::string mline;
+    while (std::getline(mifs, mline)) {
+        if (mline.rfind("MemTotal:", 0) == 0) {
+            const uint64_t kb = static_cast<uint64_t>(std::strtoull(mline.c_str() + 9, nullptr, 10));
+            info.ram_mb = kb / 1024ull;
+        } else if (mline.rfind("MemAvailable:", 0) == 0) {
+            const uint64_t kb = static_cast<uint64_t>(std::strtoull(mline.c_str() + 13, nullptr, 10));
+            info.avail_ram_mb = kb / 1024ull;
+        }
+    }
+#endif
+    return info;
+}
+
+#endif // _WIN32
+
+uint32_t hw_threads_in_first_n_cores(const CpuInfo& cpu, uint32_t core_count) {
+    const uint32_t clamped = std::clamp(core_count, 1u, std::max(1u, cpu.physical_cores));
+    uint32_t sum = 0;
+    for (uint32_t c = 0; c < clamped && c < cpu.cores.size(); ++c) {
+        sum += static_cast<uint32_t>(cpu.cores[c].slots.size());
+    }
+    return std::max(1u, sum);
+}
+
+uint32_t core_index_for_logical_slot(const CpuInfo& cpu, uint32_t logical_slot_index) {
+    uint32_t cursor = 0u;
+    for (uint32_t c = 0u; c < static_cast<uint32_t>(cpu.cores.size()); ++c) {
+        const uint32_t n = static_cast<uint32_t>(cpu.cores[c].slots.size());
+        if (logical_slot_index < cursor + n) {
+            return c;
+        }
+        cursor += n;
+    }
+    return 0u;
+}
+
+std::string classify_cache_advisory(const CpuInfo& cpu,
+                                    uint32_t cores_used,
+                                    uint64_t tree_bytes,
+                                    uint64_t hot_bytes,
+                                    uint64_t cold_and_tex_bytes,
+                                    PinMode pin_mode,
+                                    const std::vector<uint32_t>* pinned_indices) {
+    // hot_bytes already includes tree_bytes; total_ws covers Tree + HotTris/TriBlocks + ColdShade + Textures
+    const uint64_t total_ws = hot_bytes + cold_and_tex_bytes;
+
+    // 1. Check strict L1D / L0D residency (reserving 25% of L1D for thread-private stack/tile buffers)
+    const uint64_t l1d_bytes = static_cast<uint64_t>(cpu.l1d_kb > 0u ? cpu.l1d_kb : 32u) * 1024ull;
+    if (total_ws > 0u && total_ws <= (l1d_bytes * 3ull) / 4ull) {
+        return "L1D-RESIDENT (Pure ALU/SIMD Compute)";
+    }
+
+    // 2. Check strict L2 residency (fits inside private/cluster L2 even on L3-less LP-E & mobile cores)
+    const uint32_t eff_l2_kb = (cpu.l2_min_kb > 0u) ? cpu.l2_min_kb : cpu.l2_kb;
+    const uint64_t l2_bytes = static_cast<uint64_t>(eff_l2_kb) * 1024ull;
+    if (l2_bytes > 0u && total_ws <= (l2_bytes * 7ull) / 8ull) {
+        return "L2-RESIDENT (All-Core & LP-E Friendly)";
+    }
+
+    std::vector<uint32_t> active_cores;
+    if (pin_mode == PinMode::Cores && pinned_indices != nullptr && !pinned_indices->empty()) {
+        for (uint32_t ci : *pinned_indices) {
+            if (ci < cpu.cores.size()) active_cores.push_back(ci);
+        }
+    } else if (pin_mode == PinMode::Threads && pinned_indices != nullptr && !pinned_indices->empty()) {
+        std::set<uint32_t> unique_cores;
+        for (uint32_t ti : *pinned_indices) {
+            if (ti < cpu.all_slots.size()) {
+                unique_cores.insert(core_index_for_logical_slot(cpu, ti));
+            }
+        }
+        active_cores.assign(unique_cores.begin(), unique_cores.end());
+    } else {
+        const uint32_t check_n = std::min(cores_used, static_cast<uint32_t>(cpu.cores.size()));
+        active_cores.reserve(check_n);
+        for (uint32_t c = 0u; c < check_n; ++c) {
+            active_cores.push_back(c);
+        }
+    }
+
+    uint32_t l3_cores = 0u;
+    uint32_t l3_less_cores = 0u;
+    uint64_t eff_l3_slice = 0u;
+    for (uint32_t ci : active_cores) {
+        const PhysicalCore& pc = cpu.cores[ci];
+        if (!pc.has_l3) {
+            ++l3_less_cores;
+        } else {
+            ++l3_cores;
+            if (pc.l3_bytes > 0u) {
+                eff_l3_slice = (eff_l3_slice == 0u) ? pc.l3_bytes : std::min(eff_l3_slice, pc.l3_bytes);
+            }
+        }
+    }
+    if (eff_l3_slice == 0u) {
+        eff_l3_slice = cpu.l3_slice_bytes;
+    }
+
+    if (l3_less_cores > 0u && l3_cores == 0u) {
+        return "DRAM-STREAMING (Pinned L3-less LP-E Cores Only)";
+    }
+    if (eff_l3_slice == 0u) {
+        return "DRAM-STREAMING (No L3 Reported)";
+    }
+    if (l3_less_cores > 0u) {
+        if (total_ws <= eff_l3_slice) return "L3-RESIDENT on P/E + DRAM-STREAM on LP-E";
+        if (hot_bytes <= eff_l3_slice) return "HOT-L3 on P/E + DRAM-STREAM on LP-E";
+        return "EXTREME DRAM/IMC SPILL (Exceeds L3 Slice)";
+    }
+    if (total_ws <= eff_l3_slice) return "L3-RESIDENT (Compute-Bound)";
+    if (hot_bytes <= eff_l3_slice) return "HOT-L3 / COLD-STREAM (Hybrid L3 + IMC)";
+    if (tree_bytes <= eff_l3_slice) return "TREE-L3 / TRI-STREAM (Hybrid IMC + L3)";
+    return "EXTREME DRAM/IMC SPILL (Exceeds L3 Slice)";
 }
 
 std::vector<ThreadSlot> build_thread_slots(

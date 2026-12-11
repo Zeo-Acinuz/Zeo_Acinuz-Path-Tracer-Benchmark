@@ -15,8 +15,10 @@
 #include <string>
 #include <vector>
 
-#ifdef _MSC_VER
+#if defined(_MSC_VER)
 #pragma fp_contract(off)
+#elif defined(__clang__)
+#pragma STDC FP_CONTRACT OFF
 #endif
 
 namespace zapt {
@@ -119,9 +121,12 @@ bool run_golden_sentinel(IsaPath isa, std::string& out_sha256, double& out_ms) {
         g_sentinel_accel = build_fast_accel(g_sentinel_scene);
         g_sentinel_ready = true;
     }
-    if (isa == IsaPath::SSE42) {
+    if (isa == IsaPath::SSE42 || isa == IsaPath::NEON) {
         ensure_qbvh4(g_sentinel_accel);
     } else if (isa == IsaPath::AVX2 || isa == IsaPath::AVX512) {
+        ensure_qbvh8(g_sentinel_accel);
+    } else if (isa == IsaPath::SVE) {
+        ensure_qbvh4(g_sentinel_accel);
         ensure_qbvh8(g_sentinel_accel);
     }
 
@@ -159,6 +164,8 @@ IsaParityReport run_4isa_parity_suite(
     if (cpu.has_sse42)  paths.push_back(IsaPath::SSE42);
     if (cpu.has_avx2)   paths.push_back(IsaPath::AVX2);
     if (cpu.has_avx512) paths.push_back(IsaPath::AVX512);
+    if (cpu.has_neon)   paths.push_back(IsaPath::NEON);
+    if (cpu.has_sve)    paths.push_back(IsaPath::SVE);
 
     double scalar_ms = 0.0;
     for (IsaPath isa : paths) {

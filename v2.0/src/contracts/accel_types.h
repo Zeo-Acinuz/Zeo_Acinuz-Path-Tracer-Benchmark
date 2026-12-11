@@ -158,6 +158,19 @@ void intersect_packet_avx512(const AccelView& accel, const PacketRay16& pkt, Com
 void intersect_single_qbvh8_avx512(const AccelView& accel, const SingleRay& ray, CompactHit& out_hit);
 const char* kernel_isa_tag_avx512();
 
+// Isolated ARM64 NEON kernels (Per-Bucket POD Boundary + 16-bit CWBVH4 + 4-wide AdvSIMD)
+bool render_bucket_neon(const BucketTaskPod& task);
+void intersect_packet_neon(const AccelView& accel, const PacketRay16& pkt, CompactHit* out_hits);
+void intersect_single_qbvh4_neon(const AccelView& accel, const SingleRay& ray, CompactHit& out_hit);
+const char* kernel_isa_tag_neon();
+
+// Isolated ARM64 SVE kernels (Per-Bucket POD Boundary + VLA Predicated CWBVH4/CWBVH8)
+bool render_bucket_sve(const BucketTaskPod& task);
+void intersect_packet_sve(const AccelView& accel, const PacketRay16& pkt, CompactHit* out_hits);
+void intersect_single_sve(const AccelView& accel, const SingleRay& ray, CompactHit& out_hit);
+const char* kernel_isa_tag_sve();
+uint32_t query_sve_vl_bytes_sve();
+
 } // namespace zapt
 
 #ifndef ZAPT_SIMD_KERNEL_ONLY
@@ -201,22 +214,23 @@ struct FastAccel {
         return v;
     }
 
-    uint64_t active_tree_bytes(uint8_t isa_id) const {
-        if (isa_id == 1u) {
+    // active_wide_width: 0 = HotBVH2 (Scalar), 4 = CWBVH4 (SSE4.2 / NEON / 128b-SVE), 8 = CWBVH8 (AVX2 / AVX-512 / >=256b-SVE)
+    uint64_t active_tree_bytes(uint8_t active_wide_width) const {
+        if (active_wide_width == 4u) {
             return static_cast<uint64_t>(qbvh4.size()) * sizeof(QBvh4Node);
         }
-        if (isa_id == 2u || isa_id == 3u) {
+        if (active_wide_width == 8u) {
             return static_cast<uint64_t>(qbvh8.size()) * sizeof(QBvh8Node);
         }
         return static_cast<uint64_t>(hot_bvh2.size()) * sizeof(HotBvh2Node);
     }
 
-    uint64_t active_hot_bytes(uint8_t isa_id) const {
-        if (isa_id == 1u) {
+    uint64_t active_hot_bytes(uint8_t active_wide_width) const {
+        if (active_wide_width == 4u) {
             return static_cast<uint64_t>(qbvh4.size()) * sizeof(QBvh4Node) +
                    static_cast<uint64_t>(tri_blocks4.size()) * sizeof(TriBlock4);
         }
-        if (isa_id == 2u || isa_id == 3u) {
+        if (active_wide_width == 8u) {
             return static_cast<uint64_t>(qbvh8.size()) * sizeof(QBvh8Node) +
                    static_cast<uint64_t>(tri_blocks8.size()) * sizeof(TriBlock8);
         }

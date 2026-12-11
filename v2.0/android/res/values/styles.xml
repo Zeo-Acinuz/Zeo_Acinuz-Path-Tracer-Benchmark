@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="ZaptDarkTheme" parent="@android:style/Theme.DeviceDefault.NoActionBar">
+        <item name="android:windowBackground">#12151C</item>
+        <item name="android:colorBackground">#12151C</item>
+        <item name="android:statusBarColor">#12151C</item>
+        <item name="android:navigationBarColor">#12151C</item>
+        <item name="android:textColorPrimary">#E6ECF5</item>
+        <item name="android:textColorSecondary">#9BA8BC</item>
+    </style>
+</resources>

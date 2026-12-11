@@ -391,6 +391,8 @@ IsaPath resolve_isa(const BenchRequest& req, const CpuInfo& cpu) {
         case IsaPath::AVX512: return cpu.has_avx512 ? IsaPath::AVX512 : cpu.best_isa;
         case IsaPath::AVX2:   return cpu.has_avx2   ? IsaPath::AVX2   : cpu.best_isa;
         case IsaPath::SSE42:  return cpu.has_sse42  ? IsaPath::SSE42  : IsaPath::Scalar;
+        case IsaPath::SVE:    return cpu.has_sve    ? IsaPath::SVE    : (cpu.has_neon ? IsaPath::NEON : IsaPath::Scalar);
+        case IsaPath::NEON:   return cpu.has_neon   ? IsaPath::NEON   : IsaPath::Scalar;
         case IsaPath::Scalar:
         default:              return IsaPath::Scalar;
     }

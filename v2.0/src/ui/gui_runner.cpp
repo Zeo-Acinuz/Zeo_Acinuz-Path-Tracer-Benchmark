@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <exception>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -99,6 +100,7 @@ void start_benchmark(AppState& app) {
     InvalidateRect(app.hwnd, nullptr, FALSE);
 
     app.worker = std::thread([&app, this_run, req, used_isa, cores_used, bucket_size, slots = std::move(slots)]() {
+      try {
         std::string sentinel_sha;
         double sentinel_ms = 0.0;
         bool sentinel_ok = false;
@@ -187,8 +189,15 @@ void start_benchmark(AppState& app) {
                 app.status_text = st;
             }
         }
-        app.running.store(false, std::memory_order_release);
-        PostMessageA(app.hwnd, WM_BENCH_DONE, static_cast<WPARAM>(this_run), 0);
+      } catch (const std::exception& e) {
+        std::lock_guard<std::mutex> lk(app.result_mutex);
+        app.status_text = std::string("Out of Memory / Engine Error: ") + e.what();
+      } catch (...) {
+        std::lock_guard<std::mutex> lk(app.result_mutex);
+        app.status_text = "Out of Memory / Engine Error (allocation failed).";
+      }
+      app.running.store(false, std::memory_order_release);
+      PostMessageA(app.hwnd, WM_BENCH_DONE, static_cast<WPARAM>(this_run), 0);
     });
 }
 

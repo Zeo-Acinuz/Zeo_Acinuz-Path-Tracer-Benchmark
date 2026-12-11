@@ -186,12 +186,19 @@ BenchRequest read_request_from_ui(AppState& app) {
             req.isa = app.cpu.best_isa;
         } else {
             req.auto_isa = false;
+#if defined(_M_ARM64)
+            switch (isa_sel) {
+                case 1: req.isa = IsaPath::NEON;   break;
+                default: req.isa = IsaPath::Scalar; break;
+            }
+#else
             switch (isa_sel) {
                 case 1: req.isa = IsaPath::AVX512; break;
                 case 2: req.isa = IsaPath::AVX2;   break;
                 case 3: req.isa = IsaPath::SSE42;  break;
                 default: req.isa = IsaPath::Scalar; break;
             }
+#endif
         }
         const int bkt_sel = static_cast<int>(SendMessageA(app.cb_bucket, CB_GETCURSEL, 0, 0));
         req.bucket_size = (bkt_sel >= 0 && bkt_sel <= 6) ? kBucketDropdownValues[bkt_sel] : 0u;
@@ -427,9 +434,13 @@ void create_sidebar_controls(AppState& app, HWND hwnd) {
         x, y, 96, 140, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_CB_ISA)), nullptr, nullptr);
     SendMessageA(app.cb_isa, WM_SETFONT, reinterpret_cast<WPARAM>(app.font_ui), TRUE);
     SendMessageA(app.cb_isa, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>("Auto ISA"));
+#if defined(_M_ARM64)
+    SendMessageA(app.cb_isa, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(app.cpu.has_neon ? "NEON" : "NEON (N/A)"));
+#else
     SendMessageA(app.cb_isa, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(app.cpu.has_avx512 ? "AVX-512" : "AVX-512 (N/A)"));
     SendMessageA(app.cb_isa, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(app.cpu.has_avx2 ? "AVX2" : "AVX2 (N/A)"));
     SendMessageA(app.cb_isa, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(app.cpu.has_sse42 ? "SSE4.2" : "SSE4.2 (N/A)"));
+#endif
     SendMessageA(app.cb_isa, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>("Scalar"));
 
     app.cb_bucket = CreateWindowExA(0, "COMBOBOX", "",

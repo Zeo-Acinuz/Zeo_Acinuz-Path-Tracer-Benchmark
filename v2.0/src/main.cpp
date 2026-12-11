@@ -1,3 +1,4 @@
+#if defined(_WIN32)
 #ifndef _WIN32_WINNT
 #define _WIN32_WINNT 0x0A00
 #endif
@@ -8,6 +9,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#endif
 #include "contracts/sha256.h"
 #include "core/bench_config.h"
 #include "core/bvh_builder.h"
@@ -17,7 +19,9 @@
 #include "core/thread_scheduler.h"
 #include "guard/verify_guard.h"
 #include "guard/verify_parity.h"
+#if defined(_WIN32)
 #include "ui/gui_win32.h"
+#endif
 #include <cctype>
 #include <chrono>
 #include <cstdio>
@@ -66,15 +70,28 @@ void print_usage(const zapt::CpuInfo& cpu) {
                 cpu.guard.env_summary.c_str(),
                 cpu.guard.timer_source.c_str(),
                 cpu.guard.priority_label.c_str());
+#if defined(__aarch64__) || defined(_M_ARM64)
+    std::printf("ISA  : NEON=%s | SVE=%s (VL=%u-bit) | Best=%s\n",
+                cpu.has_neon ? "Yes" : "No",
+                cpu.has_sve ? "Yes" : "No",
+                cpu.sve_vl_bytes * 8u,
+                zapt::isa_path_name(cpu.best_isa));
+#else
     std::printf("ISA  : SSE4.2=%s | AVX2=%s | AVX-512=%s | Best=%s\n",
                 cpu.has_sse42 ? "Yes" : "No",
                 cpu.has_avx2 ? "Yes" : "No",
                 cpu.has_avx512 ? "Yes" : "No",
                 zapt::isa_path_name(cpu.best_isa));
+#endif
     std::printf("EXE  : SHA-256 %s\n\n", cpu.guard.exe_sha256.c_str());
     std::printf("Usage:\n");
+#if defined(_WIN32)
     std::printf("  ZeoAcinuzPathTracer_V20.exe                    Launch compact verified Win32 GUI\n");
     std::printf("  ZeoAcinuzPathTracer_V20.exe --cli [options]    Run headless CLI benchmark\n\n");
+#else
+    std::printf("  ./zapt_v20_arm64 --cli [options]               Run headless CLI benchmark\n");
+    std::printf("  ./zapt_v20_arm64 --cli --preset classic --verify-isa   Verify 0-byte ISA parity\n\n");
+#endif
     std::printf("Official Locked Presets (Strict-LCD 128 KB L2 D2 Ladder + Classic 1080p):\n");
     std::printf("  --preset <xtreme4k|xtreme8k|xtreme16k|xtreme32k|classic|custom>\n");
     std::printf("      xtreme4k  [DEFAULT] 4K  (3840x2160)  @  512 spp | D2 (582 tris, 128KB L2) | 8 bounces (~34B rays)\n");
@@ -92,7 +109,7 @@ void print_usage(const zapt::CpuInfo& cpu) {
     std::printf("  --height <1080..17280>              [Switches to Custom]\n");
     std::printf("  --cores <1..N>                      [Switches to Custom]\n");
     std::printf("  --threads <1..2048>                 [Switches to Custom]\n");
-    std::printf("  --isa <auto|avx512|avx2|sse42|scalar> [Non-auto switches to Custom]\n");
+    std::printf("  --isa <auto|avx512|avx2|sse42|neon|sve|scalar> [Non-auto switches to Custom]\n");
     std::printf("  --bucket <auto|8|16|32|64|128|256>  [Non-auto switches to Custom]\n");
     std::printf("  --spp <1..16384>                    [Switches to Custom]\n");
     std::printf("  --bounces <1..16>                   [Switches to Custom]\n");
@@ -188,6 +205,7 @@ void print_result_cli(const zapt::CpuInfo& cpu, const zapt::BenchResult& r) {
 
 int main(int argc, char** argv) {
     const zapt::CpuInfo cpu = zapt::query_cpu_info();
+#if defined(_WIN32)
     if (argc <= 1) {
         DWORD pids[2]{};
         if (GetConsoleProcessList(pids, 2u) == 1u) {
@@ -195,6 +213,12 @@ int main(int argc, char** argv) {
         }
         return zapt::run_gui(cpu);
     }
+#else
+    if (argc <= 1) {
+        print_usage(cpu);
+        return 0;
+    }
+#endif
 
     zapt::BenchRequest req = zapt::make_default_request(cpu);
     std::string json_path;
@@ -406,6 +430,8 @@ int main(int argc, char** argv) {
                 if (s == "avx512" || s == "avx-512")      req.isa = zapt::IsaPath::AVX512;
                 else if (s == "avx2")                     req.isa = zapt::IsaPath::AVX2;
                 else if (s == "sse42" || s == "sse4.2")   req.isa = zapt::IsaPath::SSE42;
+                else if (s == "neon" || s == "asimd")     req.isa = zapt::IsaPath::NEON;
+                else if (s == "sve" || s == "sve2")       req.isa = zapt::IsaPath::SVE;
                 else if (s == "scalar")                   req.isa = zapt::IsaPath::Scalar;
                 else {
                     std::fprintf(stderr, "[ERROR] Unknown --isa value: %s\n", v);
@@ -492,7 +518,12 @@ int main(int argc, char** argv) {
     }
 
     if (force_gui) {
+#if defined(_WIN32)
         return zapt::run_gui(cpu);
+#else
+        std::fprintf(stderr, "[ERROR] Native Win32 GUI is only available on Windows.\n");
+        return 2;
+#endif
     }
 
     zapt::sanitize_request(req, cpu);

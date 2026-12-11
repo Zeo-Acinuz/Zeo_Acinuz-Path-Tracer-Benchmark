@@ -75,15 +75,17 @@ where cl.exe >nul 2>&1
 if not errorlevel 1 goto :msvc_ready
 
 set "VCVARS="
-for %%E in (BuildTools Community Professional Enterprise) do (
-    if not defined VCVARS (
-        if exist "%ProgramFiles%\Microsoft Visual Studio\2022\%%E\VC\Auxiliary\Build\vcvars64.bat" (
-            set "VCVARS=%ProgramFiles%\Microsoft Visual Studio\2022\%%E\VC\Auxiliary\Build\vcvars64.bat"
+for %%Y in (2026 2022) do (
+    for %%E in (BuildTools Community Professional Enterprise) do (
+        if not defined VCVARS (
+            if exist "%ProgramFiles%\Microsoft Visual Studio\%%Y\%%E\VC\Auxiliary\Build\vcvars64.bat" (
+                set "VCVARS=%ProgramFiles%\Microsoft Visual Studio\%%Y\%%E\VC\Auxiliary\Build\vcvars64.bat"
+            )
         )
-    )
-    if not defined VCVARS (
-        if exist "%ProgramFiles(x86)%\Microsoft Visual Studio\2022\%%E\VC\Auxiliary\Build\vcvars64.bat" (
-            set "VCVARS=%ProgramFiles(x86)%\Microsoft Visual Studio\2022\%%E\VC\Auxiliary\Build\vcvars64.bat"
+        if not defined VCVARS (
+            if exist "%ProgramFiles(x86)%\Microsoft Visual Studio\%%Y\%%E\VC\Auxiliary\Build\vcvars64.bat" (
+                set "VCVARS=%ProgramFiles(x86)%\Microsoft Visual Studio\%%Y\%%E\VC\Auxiliary\Build\vcvars64.bat"
+            )
         )
     )
 )
@@ -193,7 +195,7 @@ link /nologo /LTCG /OPT:REF /OPT:ICF /SUBSYSTEM:CONSOLE ^
     build\lib\zapt_guard.lib ^
     build\lib\zapt_core.lib ^
     build\lib\zapt_isa.lib ^
-    user32.lib gdi32.lib comdlg32.lib bcrypt.lib
+    user32.lib gdi32.lib comdlg32.lib
 if errorlevel 1 goto :fail
 
 echo.

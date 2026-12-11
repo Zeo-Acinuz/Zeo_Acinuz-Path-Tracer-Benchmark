@@ -6,8 +6,10 @@
 #include <cstddef>
 #include <vector>
 
-#ifdef _MSC_VER
+#if defined(_MSC_VER)
 #pragma fp_contract(off)
+#elif defined(__clang__)
+#pragma STDC FP_CONTRACT OFF
 #endif
 
 namespace zapt {
